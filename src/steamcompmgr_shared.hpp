@@ -65,6 +65,11 @@ struct wlserver_xdg_surface_info
 	struct wl_listener map;
 	struct wl_listener unmap;
 	struct wl_listener destroy;
+
+	bool bToplevelListeners = false;
+	struct wl_listener request_maximize;
+	struct wl_listener request_fullscreen;
+	struct wl_listener toplevel_destroy;
 };
 
 
@@ -149,8 +154,11 @@ struct steamcompmgr_win_t {
 	bool sizeHintsSpecified = false;
 	bool skipTaskbar = false; 
 	bool skipPager = false;
+	bool isMaximized = false;
 	unsigned int requestedWidth = 0;
 	unsigned int requestedHeight = 0;
+	unsigned int restoreWidth = 0;
+	unsigned int restoreHeight = 0;
 	bool is_dialog = false;
 	bool maybe_a_dropdown = false;
 	bool outdatedInteractiveFocus = false;

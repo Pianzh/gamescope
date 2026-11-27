@@ -2425,13 +2425,9 @@ void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 		scaledY += ((sourceHeight / 2) - winY) * currentScaleRatio_y;
 	}
 
-	bool bNested = GetBackend()->GetCurrentMouseConnector() && GetBackend()->GetCurrentMouseConnector()->GetNestedHints();
-	if ( !bNested )
-	{
-		// Apply the cursor offset inside the texture using the display scale
-		scaledX = scaledX - (m_hotspotX * cursor_scale);
-		scaledY = scaledY - (m_hotspotY * cursor_scale);
-	}
+	// Apply the cursor offset inside the texture using the display scale
+	scaledX = scaledX - (m_hotspotX * cursor_scale);
+	scaledY = scaledY - (m_hotspotY * cursor_scale);
 
 	FrameInfo_t::Layer_t *layer = frameInfo->layers.push();
 	if ( !layer )
@@ -2547,6 +2543,7 @@ namespace PaintWindowFlag
 	static const uint32_t CoverageMode = 1u << 6;
 	static const uint32_t ClampToOutput = 1u << 7;
 	static const uint32_t SubpixelOffsets = 1u << 8;
+	static const uint32_t SurfaceTree = 1u << 9;
 }
 using PaintWindowFlags = uint32_t;
 
@@ -2889,7 +2886,7 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 
 	// Subsurfaces and popups are painted here instead of paint_all so their
 	// layers are drawn above the base plane they belong to.
-	if ( layer && ( flags & PaintWindowFlag::BasePlane ) && lastCommit )
+	if ( layer && ( flags & ( PaintWindowFlag::BasePlane | PaintWindowFlag::SurfaceTree ) ) && lastCommit )
 	{
 		struct wlr_surface *rootSurface = lastCommit->surf;
 		if ( rootSurface )
@@ -3120,7 +3117,7 @@ static void paint_pipewire()
 	const int nReservedLayers = ( !ulFocusAppId && pFocus->overlayWindow && pFocus->overlayWindow->opacity ) ? 1 : 0;
 	frameInfo.nReservedLayers = nReservedLayers;
 
-	paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &frameInfo, nullptr, 0, 1.0f, fit );
+	paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &frameInfo, nullptr, PaintWindowFlag::SurfaceTree, 1.0f, fit );
 
 	if ( !pFocus->focusWindow->isSteamStreamingClient )
 		paint_override_underlays( pFocus, pFocus->focusWindow, &frameInfo, nullptr, nReservedLayers );
@@ -3774,7 +3771,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 					screenshotFrameInfo.shaperLut[nInputEOTF] = luts[nInputEOTF].vk_lut1d;
 				}
 
-				paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &screenshotFrameInfo, nullptr, PaintWindowFlag::SubpixelOffsets, 1.0f, pFocus->overrideWindow );
+				paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &screenshotFrameInfo, nullptr, PaintWindowFlag::SubpixelOffsets | PaintWindowFlag::SurfaceTree, 1.0f, pFocus->overrideWindow );
 				if ( !pFocus->focusWindow->isSteamStreamingClient )
 					paint_override_underlays( pFocus, pFocus->focusWindow, &screenshotFrameInfo, nullptr, 0, PaintWindowFlag::SubpixelOffsets );
 				if ( pFocus->overrideWindow && !pFocus->focusWindow->isSteamStreamingClient )
@@ -4492,8 +4489,14 @@ resize_window_to_desired_geometry( xwayland_ctx_t *ctx, steamcompmgr_win_t *w )
 {
 	if ( win_has_game_id( w ) )
 	{
-		if ( window_is_fullscreen( w ) || ctx->force_windows_fullscreen )
+		if ( window_is_fullscreen( w ) || w->isMaximized || ctx->force_windows_fullscreen )
 		{
+			if ( w->isMaximized && !w->restoreWidth && !w->restoreHeight )
+			{
+				w->restoreWidth = w->GetGeometry().nWidth;
+				w->restoreHeight = w->GetGeometry().nHeight;
+			}
+
 			bool bIsSteam = window_is_steam( w );
 			int fs_width  = ctx->root_width;
 			int fs_height = ctx->root_height;
@@ -4506,6 +4509,15 @@ resize_window_to_desired_geometry( xwayland_ctx_t *ctx, steamcompmgr_win_t *w )
 
 			if ( w->GetGeometry().nWidth != fs_width || w->GetGeometry().nHeight != fs_height || globalScaleRatio != 1.0f )
 				XResizeWindow( ctx->dpy, w->xwayland().id, fs_width, fs_height );
+		}
+		else if ( w->restoreWidth || w->restoreHeight )
+		{
+			if ( (unsigned)w->GetGeometry().nWidth != w->restoreWidth ||
+				 (unsigned)w->GetGeometry().nHeight != w->restoreHeight )
+				XResizeWindow( ctx->dpy, w->xwayland().id, w->restoreWidth, w->restoreHeight );
+
+			w->restoreWidth = 0;
+			w->restoreHeight = 0;
 		}
 		else
 		{
@@ -5602,6 +5614,12 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		pFocus->pVirtualConnector->SetProperty( gamescope::ConnectorProperty::IsFileBrowser, pFocus->inputFocusWindow->bIsDolphin );
 	}
 
+	if ( pFocus->pVirtualConnector )
+	{
+		bool bHasNestedPopup = pFocus->overrideWindow && !pFocus->overrideUnderlayWindows.empty();
+		pFocus->pVirtualConnector->SetProperty( gamescope::ConnectorProperty::HasNestedPopup, bHasNestedPopup );
+	}
+
 	// Backchannel to Steam
 	unsigned long focusedWindow = 0;
 	unsigned long focusedAppId = 0;
@@ -5724,6 +5742,7 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		wlserver_lock();
 		wlserver_touchdown( 0.5, 0.5, 0, now );
 		wlserver_touchup( 0, now + 1 );
+		wlserver_touchframe();
 		wlserver_mousehide();
 		wlserver_unlock();
 	}
@@ -5756,10 +5775,12 @@ get_win_type(xwayland_ctx_t *ctx, steamcompmgr_win_t *w)
 static void
 get_size_hints(xwayland_ctx_t *ctx, steamcompmgr_win_t *w)
 {
-	XSizeHints hints;
-	long hintsSpecified = 0;
+	XSizeHints hints = {};
+	long hintsSupplied = 0;
 
-	XGetWMNormalHints(ctx->dpy, w->xwayland().id, &hints, &hintsSpecified);
+	// Xlib's supplied mask lists the fields the property can hold, not the ones the client set.
+	XGetWMNormalHints(ctx->dpy, w->xwayland().id, &hints, &hintsSupplied);
+	const long hintsSpecified = hints.flags;
 
 	const bool bHasPositionAndGravityHints = ( hintsSpecified & ( PPosition | PWinGravity ) ) == ( PPosition | PWinGravity );
 	if ( bHasPositionAndGravityHints &&
@@ -5880,6 +5901,9 @@ get_net_wm_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w)
 	for (size_t i = 0; i < nitems; i++) {
 		if (props[i] == ctx->atoms.netWMStateFullscreenAtom) {
 			w->isFullscreen = true;
+		} else if (props[i] == ctx->atoms.netWMStateMaximizedHorzAtom ||
+			   props[i] == ctx->atoms.netWMStateMaximizedVertAtom) {
+			w->isMaximized = true;
 		} else if (props[i] == ctx->atoms.netWMStateSkipTaskbarAtom) {
 			w->skipTaskbar = true;
 		} else if (props[i] == ctx->atoms.netWMStateSkipPagerAtom) {
@@ -6649,11 +6673,23 @@ handle_net_wm_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, XClientMessageEv
 	bool fullscreenChanged = false;
 	bool skipTaskbarChanged = false;
 	bool skipPagerChanged = false;
+	bool maximizedChanged = false;
+	bool bHandledMaximized = false;
 	for (size_t i = 0; i < 2; i++) {
 		if (props[i] == ctx->atoms.netWMStateFullscreenAtom) {
 			bool wasFullscreen = w->isFullscreen;
 			update_net_wm_state(action, &w->isFullscreen);
 			fullscreenChanged |= w->isFullscreen != wasFullscreen;
+			MakeFocusDirty();
+		} else if (props[i] == ctx->atoms.netWMStateMaximizedHorzAtom ||
+			   props[i] == ctx->atoms.netWMStateMaximizedVertAtom) {
+			// A message may carry both directions, which must only toggle once.
+			if (bHandledMaximized)
+				continue;
+			bHandledMaximized = true;
+			bool wasMaximized = w->isMaximized;
+			update_net_wm_state(action, &w->isMaximized);
+			maximizedChanged |= w->isMaximized != wasMaximized;
 			MakeFocusDirty();
 		} else if (props[i] == ctx->atoms.netWMStateSkipTaskbarAtom) {
 			bool wasSkipTaskbar = w->skipTaskbar;
@@ -6670,10 +6706,10 @@ handle_net_wm_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, XClientMessageEv
 		}
 	}
 
-	if (fullscreenChanged)
+	if (fullscreenChanged || maximizedChanged)
 		resize_window_to_desired_geometry( ctx, w );
 
-	if (!fullscreenChanged && !skipTaskbarChanged && !skipPagerChanged)
+	if (!fullscreenChanged && !skipTaskbarChanged && !skipPagerChanged && !maximizedChanged)
 		return;
 
 	Atom type;
@@ -6692,11 +6728,19 @@ handle_net_wm_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, XClientMessageEv
 
 	std::erase_if(atoms, [&](Atom atom) {
 		return atom == ctx->atoms.netWMStateFullscreenAtom ||
+			   atom == ctx->atoms.netWMStateMaximizedHorzAtom ||
+			   atom == ctx->atoms.netWMStateMaximizedVertAtom ||
 			   atom == ctx->atoms.netWMStateSkipTaskbarAtom ||
 			   atom == ctx->atoms.netWMStateSkipPagerAtom;
 	});
 
 	if (w->isFullscreen) atoms.push_back(ctx->atoms.netWMStateFullscreenAtom);
+	if (w->isMaximized) {
+		// We fill the output in both directions, so always advertise both
+		// atoms even when only one was requested.
+		atoms.push_back(ctx->atoms.netWMStateMaximizedHorzAtom);
+		atoms.push_back(ctx->atoms.netWMStateMaximizedVertAtom);
+	}
 	if (w->skipTaskbar) atoms.push_back(ctx->atoms.netWMStateSkipTaskbarAtom);
 	if (w->skipPager) atoms.push_back(ctx->atoms.netWMStateSkipPagerAtom);
 
@@ -8111,6 +8155,8 @@ register_cm(xwayland_ctx_t *ctx)
 	Atom supportedAtoms[] = {
 		XInternAtom(ctx->dpy, "_NET_WM_STATE", false),
 		XInternAtom(ctx->dpy, "_NET_WM_STATE_FULLSCREEN", false),
+		XInternAtom(ctx->dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", false),
+		XInternAtom(ctx->dpy, "_NET_WM_STATE_MAXIMIZED_VERT", false),
 		XInternAtom(ctx->dpy, "_NET_WM_STATE_SKIP_TASKBAR", false),
 		XInternAtom(ctx->dpy, "_NET_WM_STATE_SKIP_PAGER", false),
 		XInternAtom(ctx->dpy, "_NET_ACTIVE_WINDOW", false),
@@ -9436,6 +9482,8 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
 	ctx->atoms.netWMStateFocusedAtom = XInternAtom(ctx->dpy, "_NET_WM_STATE_FOCUSED", false);
 	ctx->atoms.netWMStateSkipTaskbarAtom = XInternAtom(ctx->dpy, "_NET_WM_STATE_SKIP_TASKBAR", false);
 	ctx->atoms.netWMStateSkipPagerAtom = XInternAtom(ctx->dpy, "_NET_WM_STATE_SKIP_PAGER", false);
+	ctx->atoms.netWMStateMaximizedHorzAtom = XInternAtom(ctx->dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", false);
+	ctx->atoms.netWMStateMaximizedVertAtom = XInternAtom(ctx->dpy, "_NET_WM_STATE_MAXIMIZED_VERT", false);
 	ctx->atoms.WLSurfaceIDAtom = XInternAtom(ctx->dpy, "WL_SURFACE_ID", false);
 	ctx->atoms.WMStateAtom = XInternAtom(ctx->dpy, "WM_STATE", false);
 	ctx->atoms.utf8StringAtom = XInternAtom(ctx->dpy, "UTF8_STRING", false);
@@ -11072,6 +11120,9 @@ steamcompmgr_main(int argc, char **argv)
 		static int nIgnoredOverlayRepaints = 0;
 		static uint64_t s_ulLastContentPaintTime = 0;
 
+		// Taken before the position is sampled, so a move during the paint asks for the next frame.
+		const bool bCursorRepaint = hasCursorRepaint.exchange( false );
+
 		if ( !hasRepaintNonBasePlane )
 			nIgnoredOverlayRepaints = 0;
 
@@ -11172,13 +11223,13 @@ steamcompmgr_main(int argc, char **argv)
 				{
 					case FlipType::Normal:
 					{
-						bShouldPaint = vblank && ( hasRepaint || hasRepaintNonBasePlane || hasCursorRepaint || bForceSyncFlip );
+						bShouldPaint = vblank && ( hasRepaint || hasRepaintNonBasePlane || bCursorRepaint || bForceSyncFlip );
 						break;
 					}
 
 					case FlipType::Async:
 					{
-						bShouldPaint = hasRepaint || hasCursorRepaint;
+						bShouldPaint = hasRepaint || bCursorRepaint;
 
 						if ( vblank && !bShouldPaint && hasRepaintNonBasePlane )
 							nIgnoredOverlayRepaints++;
@@ -11191,7 +11242,7 @@ steamcompmgr_main(int argc, char **argv)
 						bShouldPaint = hasRepaint && bVRRCanFlip;
 
 						// Content at or above adaptive_sync_cursor_min_fps carries the cursor with its own frames.
-						if ( !bShouldPaint && hasCursorRepaint && bVRRCanFlip )
+						if ( !bShouldPaint && bCursorRepaint && bVRRCanFlip )
 						{
 							const int nCursorMinFPS = cv_adaptive_sync_cursor_min_fps;
 							if ( nCursorMinFPS <= 0 ||
@@ -11206,7 +11257,7 @@ steamcompmgr_main(int argc, char **argv)
 						     cv_adaptive_sync_idle_hold )
 						{
 							bShouldPaint = true;
-							bRepeatFrame = !hasCursorRepaint && !hasRepaintNonBasePlane;
+							bRepeatFrame = !bCursorRepaint && !hasRepaintNonBasePlane;
 						}
 
 						if ( bIsVBlankFromTimer )
@@ -11270,13 +11321,16 @@ steamcompmgr_main(int argc, char **argv)
 
 			hasRepaint = false;
 			hasRepaintNonBasePlane = false;
-			hasCursorRepaint = false;
 			nIgnoredOverlayRepaints = 0;
 
 			{
 				gamescope::CScriptScopedLock script;
 				script.Manager().CallHook( "OnPostPaint" );
 			}
+		}
+		else if ( bCursorRepaint )
+		{
+			hasCursorRepaint = true;
 		}
 
 		publish_mangoapp_snapshot();

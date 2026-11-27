@@ -515,6 +515,11 @@ static void wlserver_handle_touch_motion(struct wl_listener *listener, void *dat
 	wlserver_touchmotion( event->x, event->y, event->touch_id, event->time_msec, false, touch->connector );
 }
 
+static void wlserver_handle_touch_frame(struct wl_listener *listener, void *data)
+{
+	wlserver_touchframe();
+}
+
 struct wlserver_keyboard {
 	struct wlr_keyboard *wlr;
 
@@ -553,6 +558,7 @@ static void wlserver_handle_touch_destroy(struct wl_listener *listener, void *da
 	wl_list_remove( &touch->down.link );
 	wl_list_remove( &touch->up.link );
 	wl_list_remove( &touch->motion.link );
+	wl_list_remove( &touch->frame.link );
 	wl_list_remove( &touch->destroy.link );
 	free( touch );
 }
@@ -618,6 +624,8 @@ static void wlserver_new_input(struct wl_listener *listener, void *data)
 			wl_signal_add( &touch->wlr->events.up, &touch->up );
 			touch->motion.notify = wlserver_handle_touch_motion;
 			wl_signal_add( &touch->wlr->events.motion, &touch->motion );
+			touch->frame.notify = wlserver_handle_touch_frame;
+			wl_signal_add( &touch->wlr->events.frame, &touch->frame );
 			touch->destroy.notify = wlserver_handle_touch_destroy;
 			wl_signal_add( &device->events.destroy, &touch->destroy);
 
@@ -644,6 +652,16 @@ static void handle_wl_surface_commit( struct wl_listener *l, void *data )
 	xwayland_surface_commit(surf->wlr);
 }
 
+static void xdg_toplevel_remove_listeners( wlserver_xdg_surface_info *info )
+{
+	if ( !info->bToplevelListeners )
+		return;
+
+	wl_list_remove( &info->request_maximize.link );
+	wl_list_remove( &info->request_fullscreen.link );
+	info->bToplevelListeners = false;
+}
+
 static void wlserver_xdg_surface_info_finish( struct wlserver_xdg_surface_info *info )
 {
 	{
@@ -662,6 +680,7 @@ static void wlserver_xdg_surface_info_finish( struct wlserver_xdg_surface_info *
 	wl_list_remove( &info->map.link );
 	wl_list_remove( &info->unmap.link );
 	wl_list_remove( &info->destroy.link );
+	xdg_toplevel_remove_listeners( info );
 }
 
 static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
@@ -1229,9 +1248,6 @@ static void create_gamescope_swapchain( struct wl_client *client, struct wl_reso
 	struct wl_resource *gamescope_swapchain_resource
 		= wl_resource_create( client, &gamescope_swapchain_interface, wl_resource_get_version( resource ), id );
 	wl_resource_set_implementation( gamescope_swapchain_resource, &gamescope_swapchain_impl, wl_surface_info, gamescope_swapchain_handle_resource_destroy );
-
-	if (wl_surface_info->gamescope_swapchains.size())
-		wl_log.errorf("create_swapchain: Surface already had a gamescope_swapchain! Warning!");
 
 	s_PresentTimingRoutes.emplace( gamescope_swapchain_resource,
 		std::make_shared<gamescope::PresentTimingRoute>( gamescope::PresentTimingRoute{ .resource = gamescope_swapchain_resource, .timing_events = timing_events } ) );
@@ -2005,12 +2021,15 @@ int wlsession_open_kms( const char *device_name ) {
 
 void wlsession_close_kms()
 {
+	// The session's libseat and udev events are dispatched under this lock.
+	wlserver_lock();
 	if ( wlserver.wlr.device )
 	{
 		wl_list_remove( &wlserver.wlr.device_change_listener.link );
 	}
 	wlr_session_close_file( wlserver.wlr.session, wlserver.wlr.device );
 	wlserver.wlr.device = nullptr;
+	wlserver_unlock();
 }
 
 #endif
@@ -2201,6 +2220,50 @@ wlserver_xdg_surface_info* waylandy_type_surface_new(struct wl_client *client, s
 	return xdg_surface_info;
 }
 
+static void xdg_toplevel_apply_state( struct wlr_xdg_toplevel *toplevel )
+{
+	const bool bMaximized = toplevel->requested.maximized;
+	const bool bFullscreen = toplevel->requested.fullscreen;
+	const bool bFill = ( bMaximized || bFullscreen ) && g_nNestedWidth > 0 && g_nNestedHeight > 0;
+	const int nWidth = bFill ? g_nNestedWidth : 0;
+	const int nHeight = bFill ? g_nNestedHeight : 0;
+
+	if ( !toplevel->base->initialized )
+	{
+		toplevel->scheduled.maximized = bMaximized;
+		toplevel->scheduled.fullscreen = bFullscreen;
+		toplevel->scheduled.width = nWidth;
+		toplevel->scheduled.height = nHeight;
+		return;
+	}
+
+	wlr_xdg_toplevel_set_maximized( toplevel, bMaximized );
+	wlr_xdg_toplevel_set_fullscreen( toplevel, bFullscreen );
+	wlr_xdg_toplevel_set_size( toplevel, nWidth, nHeight );
+}
+
+static void xdg_toplevel_destroy( struct wl_listener *listener, void *data )
+{
+	wlserver_xdg_surface_info *info = wl_container_of( listener, info, toplevel_destroy );
+
+	xdg_toplevel_remove_listeners( info );
+	wl_list_remove( &info->toplevel_destroy.link );
+}
+
+static void xdg_toplevel_request_maximize( struct wl_listener *listener, void *data )
+{
+	wlserver_xdg_surface_info *info = wl_container_of( listener, info, request_maximize );
+	if ( info->xdg_surface && info->xdg_surface->toplevel )
+		xdg_toplevel_apply_state( info->xdg_surface->toplevel );
+}
+
+static void xdg_toplevel_request_fullscreen( struct wl_listener *listener, void *data )
+{
+	wlserver_xdg_surface_info *info = wl_container_of( listener, info, request_fullscreen );
+	if ( info->xdg_surface && info->xdg_surface->toplevel )
+		xdg_toplevel_apply_state( info->xdg_surface->toplevel );
+}
+
 void xdg_toplevel_new(struct wl_listener *listener, void *data)
 {
 	struct wlr_xdg_toplevel *toplevel = (struct wlr_xdg_toplevel *)data;
@@ -2214,6 +2277,14 @@ void xdg_toplevel_new(struct wl_listener *listener, void *data)
 	wl_signal_add(&xdg_surface->events.destroy, &surface_info->destroy);
 
 	surface_info->xdg_surface = xdg_surface;
+
+	surface_info->request_maximize.notify = xdg_toplevel_request_maximize;
+	wl_signal_add(&toplevel->events.request_maximize, &surface_info->request_maximize);
+	surface_info->request_fullscreen.notify = xdg_toplevel_request_fullscreen;
+	wl_signal_add(&toplevel->events.request_fullscreen, &surface_info->request_fullscreen);
+	surface_info->toplevel_destroy.notify = xdg_toplevel_destroy;
+	wl_signal_add(&toplevel->events.destroy, &surface_info->toplevel_destroy);
+	surface_info->bToplevelListeners = true;
 }
 
 
@@ -3002,6 +3073,28 @@ static void wlserver_clampcursor()
 	wlserver.mouse_surface_cursory = std::clamp( wlserver.mouse_surface_cursory, 0.0, double( std::max( nHeight - 1, 0 ) ) );
 }
 
+static struct wlr_surface *wlserver_pointer_surface_at( struct wlr_surface *surface, double x, double y, double *sx, double *sy )
+{
+	if ( !surface )
+		return nullptr;
+
+	if ( struct wlr_xdg_surface *xdg_surface = wlr_xdg_surface_try_from_wlr_surface( surface ) )
+		if ( struct wlr_surface *hit = wlr_xdg_surface_popup_surface_at( xdg_surface, x, y, sx, sy ) )
+			return hit;
+
+	*sx = x;
+	*sy = y;
+	return surface;
+}
+
+static void wlserver_update_pointer_focus( struct wlr_surface *surface, double sx, double sy )
+{
+	if ( !surface || wlserver.wlr.seat->pointer_state.focused_surface == surface )
+		return;
+
+	wlr_seat_pointer_notify_enter( wlserver.wlr.seat, surface, sx, sy );
+}
+
 void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x /* = 0 */, int y /* = 0 */ )
 {
 	assert( wlserver_is_lock_held() );
@@ -3028,9 +3121,12 @@ void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x /* = 0 */, int y
 		}
 	}
 
+	double sx = wlserver.mouse_surface_cursorx;
+	double sy = wlserver.mouse_surface_cursory;
+	struct wlr_surface *focus = wlserver_pointer_surface_at( wlrsurface, sx, sy, &sx, &sy );
+
 	wlserver_oncursorevent();
-	wlr_seat_pointer_warp( wlserver.wlr.seat, wlserver.mouse_surface_cursorx, wlserver.mouse_surface_cursory );
-	wlr_seat_pointer_notify_enter( wlserver.wlr.seat, wlrsurface, wlserver.mouse_surface_cursorx, wlserver.mouse_surface_cursory );
+	wlserver_update_pointer_focus( focus, sx, sy );
 }
 
 void wlserver_clear_dropdowns()
@@ -3283,6 +3379,9 @@ void wlserver_mousemotion( double dx, double dy, uint32_t time )
 	double sy = wlserver.mouse_surface_cursory;
 	wlserver_drag_anchor_apply( sx, sy );
 
+	struct wlr_surface *focus = wlserver_pointer_surface_at( wlserver.mouse_focus_surface, sx, sy, &sx, &sy );
+	wlserver_update_pointer_focus( focus, sx, sy );
+
 	wlr_seat_pointer_notify_motion( wlserver.wlr.seat, time, sx, sy );
 	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
 }
@@ -3305,6 +3404,9 @@ void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
 	double sx = wlserver.mouse_surface_cursorx;
 	double sy = wlserver.mouse_surface_cursory;
 	wlserver_drag_anchor_apply( sx, sy );
+
+	struct wlr_surface *focus = wlserver_pointer_surface_at( wlserver.mouse_focus_surface, sx, sy, &sx, &sy );
+	wlserver_update_pointer_focus( focus, sx, sy );
 
 	wlr_seat_pointer_notify_motion( wlserver.wlr.seat, time, sx, sy );
 	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
@@ -3582,6 +3684,14 @@ void wlserver_touchup( int touch_id, uint32_t time )
 
 	wlserver_drag_anchor_release();
 	bump_input_counter();
+}
+
+// Ends a group of touch events. Clients may not act on them until this is sent.
+void wlserver_touchframe()
+{
+	assert( wlserver_is_lock_held() );
+
+	wlr_seat_touch_notify_frame( wlserver.wlr.seat );
 }
 
 gamescope_xwayland_server_t *wlserver_get_xwayland_server( size_t index )
